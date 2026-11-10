@@ -4,17 +4,22 @@
 - [Clock and Timecop](#clock-and-timecop)
   - [INSTALL](#install)
   - [FEATURES](#features)
-  - [Freezing time](#freezing-time)
+  - [How it works](#how-it-works)
   - [USAGE](#usage)
+    - [timecop.Travel](#timecoptravel)
     - [timecop.Travel + timecop.Freeze](#timecoptravel--timecopfreeze)
     - [timecop.SetSpeed](#timecopsetspeed)
+    - [Testing a scheduler](#testing-a-scheduler)
+  - [Freezing time](#freezing-time)
   - [Design](#design)
   - [References](#references)
   - [FAQ](#faq)
     - [What is the performance impact on my production code if I use clock?](#what-is-the-performance-impact-on-my-production-code-if-i-use-clock)
+    - [Which parts of the `time` package does clock cover?](#which-parts-of-the-time-package-does-clock-cover)
     - [Why not pass a function argument or time value directly to a function/method?](#why-not-pass-a-function-argument-or-time-value-directly-to-a-functionmethod)
     - [Will this replace dependency injection for time-related configurations?](#will-this-replace-dependency-injection-for-time-related-configurations)
     - [Why not just use a global variable with `time.Now`?](#why-not-just-use-a-global-variable-with-timenow)
+    - [Can I use timecop in parallel tests?](#can-i-use-timecop-in-parallel-tests)
     - [How does the clock package help with testing time-dependent goroutine synchronization?](#how-does-the-clock-package-help-with-testing-time-dependent-goroutine-synchronization)
     - [Does the `clock` package have a monotonic view of time?](#does-the-clock-package-have-a-monotonic-view-of-time)
 
@@ -23,8 +28,8 @@
 # Clock and Timecop
 
 The `clock` package is designed to make testing time-dependent code more straightforward and reliable.
-Acting as a drop-in replacement for the standard time package,
-it introduces advanced features such as "time travel" and "time scaling",
+Acting as a drop-in replacement for the parts of the standard `time` package that read or wait on the current time,
+it introduces advanced features such as "time travel", "freezing" and "time scaling",
 making it easier to simulate and control time within your tests.
 
 It’s important to note that these enhanced features are available only during testing.
@@ -42,23 +47,28 @@ go get go.llib.dev/testcase/clock
 
 ## FEATURES
 
-- Drop in replacement for standard `time` package
+- Drop in replacement for the standard `time` package's `Now`, `Since`, `Sleep`, `After` and `NewTicker`
 - Freeze time to a specific point.
 - Travel back to a specific time, but allow time to continue moving forward.
 - Scale time by a given scaling factor will cause the time to move at an accelerated pace.
+- Tickers, `clock.After` and `clock.Sleep` react to time travel, so schedulers can be tested without waiting
 - No dependencies other than the stdlib
 - Continous and nested calls with timecop.Travel are supported
 - Works with any regular Go projects
 
-## Freezing time
+## How it works
 
-Using the `timecop` package, you can freeze time in `clock` at different levels during a time travelling.
+`clock` decides once, when the package is initialised, how it behaves, based on [`testing.Testing()`](https://pkg.go.dev/testing#Testing):
 
-The first level, `timecop.Freeze`, stops the timeline from moving forward but doesn't halt tickers or functions that depend on time. This is useful for testing components that depends on background goroutines that has time-based scheduling, allowing events to fire while ensuring you can assert time values in entity fields.
-Think of it like freezing a river — the surface is still, but the flow underneath continues.
+- **In production**, its functions are hard-wired to the `time` package: `clock.Now` calls `time.Now`, `clock.After` calls `time.After`, and so on.
+  There is no state, no lock and no API that could change this, so it can't work any other way.
+- **During testing** (`go test`), its functions are wired to a single, global fake clock.
+  The fake clock still uses the `time` package under the hood, so until a test manipulates it, it reports the real time.
+  It keeps track of the time manipulations issued with `timecop` (travelling, freezing, speed changes),
+  and notifies the pending `clock.After`, `clock.Sleep` calls and `clock.Ticker`s about them,
+  so they can fire, keep waiting, or deliver the ticks that the skipped time span would have produced.
 
-The second level, `timecop.DeepFreeze`, completely freezes all time-related values and prevents functions like `clock.Ticker`, `clock.After`, and `clock.Sleep` from firing until time is moved forward. This is useful for testing components with time-sensitive behaviour.
-With the river example, deep freeze would mean turning a river into something like a glacier.
+Every `timecop` call is undone as part of the test's teardown.
 
 ## USAGE
 
@@ -80,12 +90,12 @@ func Test(t *testing.T) {
 
    MyFunc := func() Entity {
       return Entity{
-         CreatedAt: clock.TimeNow(),
+         CreatedAt: clock.Now(),
       }
    }
 
    expected := Entity{
-      CreatedAt: clock.TimeNow(),
+      CreatedAt: clock.Now(),
    }
 
    timecop.Travel(t, expected.CreatedAt, timecop.Freeze)
@@ -96,9 +106,32 @@ func Test(t *testing.T) {
 
 Time travelling is undone as part of the test's teardown.
 
+### timecop.Travel
+
+`timecop.Travel` accepts either a `time.Duration`, to travel relative to the current time,
+or a `time.Time`, to travel to a specific point in time.
+
+```go
+timecop.Travel(t, time.Hour)      // clock.Now() is now + 1 hour, and time keeps moving
+timecop.Travel(t, -24*time.Hour)  // travelling backwards is also possible
+timecop.Travel(t, time.Date(2022, 01, 01, 12, 0, 0, 0, time.Local))
+```
+
+Since `timecop.Travel` is generic, untyped constants don't work as a duration.
+Use `time.Duration(0)` instead of `0`, for example, to freeze the current time: `timecop.Travel(t, time.Duration(0), timecop.Freeze)`.
+
 ### timecop.Travel + timecop.Freeze
 
-The Freeze option causes the observed time to stop until the first time reading event.
+The Freeze option stops the observed time at the point where the travel landed.
+`clock.Now()` keeps returning that time until the time is unfrozen, or the test finishes.
+
+Freezing is kept by subsequent travels, which makes stepping through time easy:
+
+```go
+timecop.Travel(t, date, timecop.Freeze)            // clock.Now() == date
+timecop.Travel(t, time.Hour)                       // clock.Now() == date + 1 hour, still frozen
+timecop.Travel(t, clock.Now(), timecop.Unfreeze)   // time flows again from date + 1 hour
+```
 
 ### timecop.SetSpeed
 
@@ -113,6 +146,77 @@ timecop.SetSpeed(t, 1000) // accelerate speed by 1000x times from now on.
 clock.Sleep(time.Hour) // same
 ```
 
+### Testing a scheduler
+
+A component that does something once a day can be tested in milliseconds.
+With `timecop.DeepFreeze`, tickers only move when the test travels in time,
+which gives exact control over when the scheduled work happens.
+
+```go
+func (r Reminder) Start(ctx context.Context) {
+   ticker := clock.NewTicker(r.Interval)
+   go func() {
+      defer ticker.Stop()
+      for {
+         select {
+         case <-ctx.Done():
+            return
+         case <-ticker.C:
+            _ = r.Send(ctx)
+         }
+      }
+   }()
+}
+
+func TestReminder(t *testing.T) {
+   timecop.Travel(t, time.Duration(0), timecop.DeepFreeze) // tickers only move when the test travels
+
+   var sent atomic.Int64
+   ctx, cancel := context.WithCancel(context.Background())
+   t.Cleanup(cancel)
+   Reminder{
+      Interval: 24 * time.Hour,
+      Send:     func(context.Context) error { sent.Add(1); return nil },
+   }.Start(ctx)
+
+   timecop.Travel(t, 24*time.Hour-time.Second) // not a full day yet
+   assert.Equal(t, sent.Load(), 0)
+
+   timecop.Travel(t, time.Second) // the day is over
+   assert.Eventually(t, time.Second, func(t testing.TB) {
+      assert.Equal(t, sent.Load(), 1)
+   })
+
+   timecop.Travel(t, 3*24*time.Hour) // the ticks of the skipped days are delivered
+   assert.Eventually(t, time.Second, func(t testing.TB) {
+      assert.Equal(t, sent.Load(), 4)
+   })
+}
+```
+
+Make sure the ticker exists before travelling;
+a ticker created after a time travel starts counting from the time where the travel landed.
+
+## Freezing time
+
+Using the `timecop` package, you can freeze time in `clock` at different levels during a time travelling.
+
+The first level, `timecop.Freeze`, stops the timeline from moving forward but doesn't halt tickers or functions that depend on time. This is useful for testing components that depends on background goroutines that has time-based scheduling, allowing events to fire while ensuring you can assert time values in entity fields.
+Think of it like freezing a river — the surface is still, but the flow underneath continues.
+
+The second level, `timecop.DeepFreeze`, completely freezes all time-related values and prevents functions like `clock.Ticker`, `clock.After`, and `clock.Sleep` from firing until time is moved forward. This is useful for testing components with time-sensitive behaviour.
+With the river example, deep freeze would mean turning a river into something like a glacier.
+When time is moved forward during a deep freeze, tickers deliver the ticks that the travelled time span would have produced,
+and `clock.After` / `clock.Sleep` finish if their deadline was reached.
+
+| Timeline     | `clock.Now` / `clock.Since`  | `clock.Sleep` / `clock.After`                             | `clock.Ticker`                                       |
+|--------------|------------------------------|-----------------------------------------------------------|------------------------------------------------------|
+| flowing      | moves forward                | wait, or finish once a travel reaches their deadline      | ticks, and replays ticks skipped by a forward travel |
+| `Freeze`     | fixed where the travel landed | still wait in real time, and finish on reaching the deadline | keeps ticking in real time                        |
+| `DeepFreeze` | fixed where the travel landed | wait until a travel reaches their deadline                | halted until a forward travel, then replays ticks    |
+
+To let time flow again, travel with the `timecop.Unfreeze` option.
+
 ## Design
 
 The package uses a singleton pattern.
@@ -121,6 +225,14 @@ but upon doing spiking with it, it felt foreign to how we currently use time.Now
 Also, it made it possible that different components reside in different timelines,
 while time should be observed as a singleton entity by the whole application.
 Time manipulation seems to be a good use case where the singleton pattern is the least wrong solution.
+
+The `time` package itself is a global, singleton upstream dependency, and components in a software rarely have different runtime clocks.
+If each component received its own clock dependency, which needs faking independently,
+then classicist-style tests that use many composed components would need to know
+which of those components are time-sensitive, at any depth, to fake each of their clocks.
+That is implementation knowledge in the tests, and very easy to slip on.
+With a global clock, every component stays on the same timeline, tests can use the same constructors as production,
+and time manipulation in tests becomes straightforward.
 
 ## References
 
@@ -133,6 +245,21 @@ The package was inspired by [travisjeffery' timecop project](https://github.com/
 There is no performance impact on your production code. 
 The time-travel feature is only enabled during testing. 
 In a production environment, the clock's functions act as aliases for the standard `time` functions.
+
+### Which parts of the `time` package does clock cover?
+
+`clock` covers the functions that read or wait on the current time:
+`clock.Now`, `clock.Since`, `clock.Sleep`, `clock.After` and `clock.NewTicker`.
+Types, constants, parsing, formatting and time arithmetic are still used from the `time` package.
+
+Some of the remaining functions can be expressed with `clock`:
+
+- `time.Until(t)` → `t.Sub(clock.Now())`
+- `time.Tick(d)` → `clock.NewTicker(d)`
+- `time.NewTimer(d)` / `time.AfterFunc(d, f)` → `select` on `clock.After(d)`
+
+Code that uses `time.Now` directly, such as `context.WithTimeout` or third-party libraries, is not affected by time travelling.
+If a library allows configuring its time source, you can pass `clock.Now` to it.
 
 ### Why not pass a function argument or time value directly to a function/method?
 
@@ -153,6 +280,12 @@ If you decide to use a global variable, I highly recommend creating a Stub funct
 
 If you're looking to create a reusable component in the form of a shared package that supports time manipulation in tests, make sure the common package that has the time stub functionality is easily accessible to those using your package.
 
+### Can I use timecop in parallel tests?
+
+No. Time is shared by the whole test process, so a time travel in one test would affect every other test running in parallel.
+To prevent this, `timecop` fails when it is used in a test that is marked with `t.Parallel()`.
+When using `testcase.Spec`, mark the specs that use `timecop` with `s.HasSideEffect()`.
+
 ### How does the clock package help with testing time-dependent goroutine synchronization?
 
 The `clock` package focuses on time manipulation rather than testing the implementation details of components using goroutines. 
@@ -169,7 +302,7 @@ func TestXXX(t *testing.T) {
 
    timecop.Travel(t, time.Hour) // trigger time related behavioural change
 
-   assert.Eventually(t, time.Second, func(t assert.It) { // assert that eventually within a second, we expect an outcome
+   assert.Eventually(t, time.Second, func(t testing.TB) { // assert that eventually within a second, we expect an outcome
       got := subject.LookupSomething(...)
       assert.Equal(t, got, "expected")
    })
@@ -195,4 +328,3 @@ In this sense, `clock` isn't strictly monotonic because you can set it to a spec
 After time travel, time is monotonic again until you again make a travel back in time.
 
 It’s open to interpretation whether the `clock` remains monotonic when time is frozen with `timecop`.
-

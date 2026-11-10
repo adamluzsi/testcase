@@ -273,6 +273,25 @@ func TestAfter(t *testing.T) {
 
 	})
 
+	s.Test("when clock.After is made during deep freeze, then it delivers the current time once a time travel reaches its deadline", func(t *testcase.T) {
+		timecop.Travel(t, time.Duration(0), timecop.DeepFreeze)
+
+		duration := time.Hour
+		ch := clock.After(duration)
+
+		timecop.Travel(t, duration+time.Nanosecond)
+
+		select {
+		case got, ok := <-ch:
+			assert.True(t, ok, "clock.After was expected to deliver a time value, not to close its channel without one")
+			assert.False(t, got.IsZero(), "clock.After delivered a zero time")
+			assert.True(t, got.Equal(clock.Now()),
+				assert.MessageF("expected the frozen current time (%s), got %s", clock.Now(), got))
+		case <-time.After(time.Second):
+			t.Fatal("clock.After was expected to finish after travelling past its deadline")
+		}
+	})
+
 	thenItsGoroutineFinishesEvenIfTheChannelIsNeverReceived := func(s *testcase.Spec) {
 		s.Then("its goroutine finishes, even if the returned channel is never received", func(t *testcase.T) {
 			label := t.Random.UUID()
@@ -289,10 +308,34 @@ func TestAfter(t *testing.T) {
 
 	thenItsGoroutineFinishesEvenIfTheChannelIsNeverReceived(s)
 
+	thenItDeliversASingleValueAndNeverClosesTheChannel := func(s *testcase.Spec) {
+		s.Then("like time.After, it delivers a single value, and never closes the channel", func(t *testcase.T) {
+			ch := clock.After(duration.Get(t))
+
+			select {
+			case got, ok := <-ch:
+				assert.True(t, ok, "the first receive was expected to get a value")
+				assert.False(t, got.IsZero(), "clock.After delivered a zero time")
+			case <-time.After(duration.Get(t) + time.Second):
+				t.Fatal("clock.After was expected to deliver a value once its duration passed")
+			}
+
+			assert.NotWithin(t, BufferTime, func(ctx context.Context) {
+				select {
+				case <-ch:
+				case <-ctx.Done():
+				}
+			}, "a second receive was expected to block, as with time.After, whose channel is never closed")
+		})
+	}
+
+	thenItDeliversASingleValueAndNeverClosesTheChannel(s)
+
 	s.When("the duration is zero", func(s *testcase.Spec) {
 		duration.LetValue(s, 0)
 
 		thenItsGoroutineFinishesEvenIfTheChannelIsNeverReceived(s)
+		thenItDeliversASingleValueAndNeverClosesTheChannel(s)
 	})
 }
 
@@ -386,6 +429,7 @@ func TestNewTicker(t *testing.T) {
 
 	s.Test("time travelling affect ticks", func(t *testcase.T) {
 		duration.Set(t, time.Duration(t.Random.IntBetween(int(time.Minute), int(time.Hour))))
+		ticker := ticker.Get(t) // the ticker is made before the time travels
 		var (
 			now  int64
 			done = make(chan struct{})
@@ -393,7 +437,7 @@ func TestNewTicker(t *testing.T) {
 		defer close(done)
 		go func() {
 			select {
-			case at := <-ticker.Get(t).C:
+			case at := <-ticker.C:
 				t.Log("ticker ticked", pp.Format(at))
 				atomic.AddInt64(&now, at.Unix())
 			case <-done:
@@ -488,6 +532,7 @@ func TestNewTicker(t *testing.T) {
 
 	s.Test("deep freeze that happened during the ticker's lifetime will affect the frequency of the ticks as it will make it halt", func(t *testcase.T) {
 		duration.Set(t, time.Second)
+		ticker := ticker.Get(t) // the ticker is made before the deep freeze and the travel
 		timecop.Travel(t, time.Duration(0), timecop.DeepFreeze)
 		_, ok := internal.Check()
 		assert.True(t, ok)
@@ -496,7 +541,7 @@ func TestNewTicker(t *testing.T) {
 		go func() {
 			for {
 				select {
-				case <-ticker.Get(t).C:
+				case <-ticker.C:
 					atomic.AddInt64(&ticks, 1)
 				case <-t.Done():
 					return
@@ -666,6 +711,17 @@ func TestNewTicker(t *testing.T) {
 		// *FLAKY
 	})
 
+	s.Test("stopping an already stopped ticker has no effect, as with time.Ticker", func(t *testcase.T) {
+		// The ticker is not stopped as part of the teardown,
+		// so a Stop that never returns fails this test, without blocking the teardown as well.
+		ticker := clock.NewTicker(time.Hour)
+		ticker.Stop()
+
+		assert.Within(t, time.Second, func(ctx context.Context) {
+			ticker.Stop()
+		}, "the second Stop was expected to return")
+	})
+
 	t.Run("race", func(t *testing.T) {
 		ticker := clock.NewTicker(time.Nanosecond)
 		const timeout = 50 * time.Millisecond
@@ -768,6 +824,126 @@ func TestNewTicker_withZeroDuration(t *testing.T) {
 	t.Log("clock.NewTicker with zero behaves as ")
 	assert.Panic(t, func() {
 		clock.NewTicker(0)
+	})
+}
+
+// TestNewTicker_timeTravelAroundCreation covers time travels that happen before or while a ticker is made.
+//
+// Unlike TestNewTicker, it doesn't use testcase.Flaky,
+// because a retry would hide a tick that was delivered more than once.
+func TestNewTicker_timeTravelAroundCreation(t *testing.T) {
+	s := testcase.NewSpec(t)
+	s.HasSideEffect()
+
+	duration := testcase.LetValue(s, time.Hour)
+	travelOptions := testcase.Let(s, func(t *testcase.T) []timecop.TravelOption {
+		return nil
+	})
+
+	// countTicks counts the ticks of the ticker until the test is done.
+	countTicks := func(t *testcase.T, ticker *clock.Ticker) *int64 {
+		var ticks int64
+		go func() {
+			for {
+				select {
+				case <-ticker.C:
+					atomic.AddInt64(&ticks, 1)
+				case <-t.Done():
+					return
+				}
+			}
+		}()
+		return &ticks
+	}
+
+	newCountedTicker := func(t *testcase.T) *int64 {
+		ticker := clock.NewTicker(duration.Get(t))
+		t.Defer(ticker.Stop)
+		return countTicks(t, ticker)
+	}
+
+	thenTheTickerCountsItsTicksFromItsCreation := func(s *testcase.Spec) {
+		s.Then("the new ticker doesn't replay the earlier time travel as ticks", func(t *testcase.T) {
+			ticks := newCountedTicker(t)
+
+			time.Sleep(BufferTime)
+			assert.Equal(t, atomic.LoadInt64(ticks), 0,
+				"a ticker was not expected to tick before its duration passed since its creation")
+		})
+
+		s.Then("the new ticker ticks once, when a time travel passes its duration since its creation", func(t *testcase.T) {
+			ticks := newCountedTicker(t)
+
+			timecop.Travel(t, duration.Get(t)+time.Nanosecond)
+
+			assert.Eventually(t, time.Second, func(it testing.TB) {
+				assert.True(it, 1 <= atomic.LoadInt64(ticks), "a tick was expected after the travel")
+			})
+			time.Sleep(BufferTime)
+			assert.Equal(t, atomic.LoadInt64(ticks), 1,
+				"the travel passed a single tick's duration, so exactly one tick was expected")
+		})
+	}
+
+	s.When("a time travel happened before the ticker was made", func(s *testcase.Spec) {
+		s.Before(func(t *testcase.T) {
+			timecop.Travel(t, 10*duration.Get(t), travelOptions.Get(t)...)
+		})
+
+		thenTheTickerCountsItsTicksFromItsCreation(s)
+
+		s.And("the time travel deep froze the time", func(s *testcase.Spec) {
+			travelOptions.Let(s, func(t *testcase.T) []timecop.TravelOption {
+				return []timecop.TravelOption{timecop.DeepFreeze}
+			})
+
+			thenTheTickerCountsItsTicksFromItsCreation(s)
+		})
+	})
+
+	s.Test("when many tickers are made right before a time travel, then each of them ticks for the travel only once", func(t *testcase.T) {
+		// A travel is only at risk of being handled twice when it lands while a ticker is still starting up,
+		// so each round makes a burst of tickers right before travelling.
+		// The travel goes one and a half ticks forward, which is still exactly one tick,
+		// but leaves enough room that a duplicated handling of the travel would replay a second tick.
+		const rounds, tickerCount = 5, 1000
+		for round := 0; round < rounds; round++ {
+			// a zero travel ensures that the round's tickers aren't made right after the previous round's travel
+			timecop.Travel(t, time.Duration(0))
+
+			var (
+				d        = duration.Get(t)
+				tickers  = make([]*clock.Ticker, 0, tickerCount)
+				counters = make([]*int64, 0, tickerCount)
+			)
+			for i := 0; i < tickerCount; i++ {
+				ticker := clock.NewTicker(d)
+				tickers = append(tickers, ticker)
+				counters = append(counters, countTicks(t, ticker))
+			}
+			t.Defer(func() {
+				for _, ticker := range tickers {
+					ticker.Stop()
+				}
+			})
+
+			timecop.Travel(t, d+d/2)
+
+			assert.Eventually(t, 3*time.Second, func(it testing.TB) {
+				for _, ticks := range counters {
+					assert.True(it, 1 <= atomic.LoadInt64(ticks), "every ticker was expected to tick after the travel")
+				}
+			})
+			time.Sleep(BufferTime)
+			unexpected := map[int]int64{} // ticker index -> tick count
+			for i, ticks := range counters {
+				if n := atomic.LoadInt64(ticks); n != 1 {
+					unexpected[i] = n
+				}
+			}
+			assert.Empty(t, unexpected, assert.MessageF("round %d: the travel passed a single tick's duration, "+
+				"so every ticker was expected to tick exactly once", round))
+		}
 	})
 }
 

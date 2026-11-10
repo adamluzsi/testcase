@@ -23,15 +23,15 @@ func (tl Timeline) IsZero() bool {
 }
 
 func SetSpeed(s float64) func() {
-	defer notify()
 	defer mSync()()
+	defer notify()
 	frozen := chrono.Timeline.Frozen
 	td := setTime(getTime(), Option{Freeze: frozen})
 	og := chrono.Timeline.Speed
 	chrono.Timeline.Speed = s
 	return func() {
-		defer notify()
 		defer mSync()()
+		defer notify()
 		chrono.Timeline.Speed = og
 		td()
 	}
@@ -44,12 +44,12 @@ type Option struct {
 }
 
 func SetTime(target time.Time, opt Option) func() {
-	defer notify()
 	defer mSync()()
+	defer notify()
 	td := setTime(target, opt)
 	return func() {
-		defer notify()
 		defer mSync()()
+		defer notify()
 		td()
 	}
 }

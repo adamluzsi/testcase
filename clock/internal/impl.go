@@ -41,8 +41,8 @@ func After(d time.Duration) <-chan time.Time {
 	go func() {
 		timeTravel := make(chan TimeTravelEvent)
 		defer Notify(timeTravel)()
-		defer close(ch)
 		deadline := startedAt.Add(d)
+		var deadlineReached bool
 		var handleTimeTravel = func(tt TimeTravelEvent) bool {
 			for {
 				if tt.When.After(deadline) || tt.When.Equal(deadline) {
@@ -56,9 +56,7 @@ func After(d time.Duration) <-chan time.Time {
 			}
 		}
 		if tt, ok := Check(); ok && tt.Deep && tt.Freeze {
-			if handleTimeTravel(tt) {
-				return
-			}
+			deadlineReached = handleTimeTravel(tt)
 		}
 		var onWait = func() (_restart bool) {
 			c, td := timeAfterWithCleanup(RemainingDuration(startedAt, d))
@@ -70,7 +68,9 @@ func After(d time.Duration) <-chan time.Time {
 				return false
 			}
 		}
-		for onWait() {
+		if !deadlineReached {
+			for onWait() {
+			}
 		}
 		ch <- Now()
 	}()
@@ -118,6 +118,7 @@ type TestTicker struct {
 	duration     time.Duration
 	onInit       sync.Once
 	lock         sync.RWMutex // is lock really needed if only the background goroutine reads the values from it?
+	running      bool
 	done         chan struct{}
 	pulse        chan struct{}
 	ticker       *time.Ticker
@@ -129,16 +130,24 @@ func (t *TestTicker) init() {
 		t.C = make(chan time.Time)
 		t.done = make(chan struct{})
 		t.pulse = make(chan struct{})
+		// The subscription happens before NewTicker returns, together with taking the starting time,
+		// so every time travel is either before the ticker's start, or delivered to it as an event, but never both.
+		// Ticks are counted from the start, as with time.NewTicker,
+		// thus earlier time travels are not replayed as ticks.
+		timeTravel := make(chan TimeTravelEvent)
+		tt, startedAt, unsubscribe := Subscribe(timeTravel)
+		t.updateLastTickedAtTo(startedAt)
 		t.ticker = time.NewTicker(t.getScaledDuration())
-		t.updateLastTickedAt()
-		go func() {
-			timeTravel := make(chan TimeTravelEvent)
-			defer Notify(timeTravel)()
+		t.lock.Lock()
+		t.running = true
+		t.lock.Unlock()
 
-			w := t.regularTickWait()
-			if tt, ok := Check(); ok { // trigger initial time travel awareness
-				w = t.handleTimeTravel(tt)
-			}
+		w := t.regularTickWait()
+		if tt.Deep && tt.Freeze {
+			w = tickWait{} // halted until a time travel moves the time
+		}
+		go func() {
+			defer unsubscribe()
 
 			// The ticker goroutine lives as long as the ticker,
 			// so waits are chained in a loop rather than through recursion,
@@ -277,10 +286,14 @@ func (t *TestTicker) fastForwardTicksTo(from, till time.Time) func() {
 // Stop turns off a ticker. After Stop, no more ticks will be sent.
 // Stop does not close the channel, to prevent a concurrent goroutine
 // reading from the channel from seeing an erroneous "tick".
+// Stopping a stopped ticker has no effect, as with time.Ticker.
 func (t *TestTicker) Stop() {
 	t.lock.Lock()
 	defer t.lock.Unlock()
-	t.init()
+	if !t.running {
+		return
+	}
+	t.running = false
 	close(t.done)
 	t.ticker.Stop()
 	t.onInit = sync.Once{}
